@@ -52,9 +52,14 @@
 
         requestTimeoutMs: 20 * 1000,
 
-        // true: keep the page stopped if DNS or list retrieval fails.
-        // false: allow the page when checking fails.
+        // true: keep the page stopped if a blocklist cannot be checked.
+        // false: allow the page when blocklist checking fails.
+        // DNS names that simply do not resolve are always allowed.
         failClosed: true,
+
+        // Unresolved names are cached only briefly so a temporarily unavailable
+        // hostname is retried soon.
+        unresolvedCacheMs: 60 * 1000,
     };
 
     const STORAGE_PREFIX = 'malicious-ip-navigation-guard:v1';
@@ -63,6 +68,12 @@
     const hostname = normalizeHostname(location.hostname);
 
     if (!hostname || !/^https?:$/.test(location.protocol)) {
+        return;
+    }
+
+    // Never inspect obvious local-only destinations. This covers localhost names
+    // and direct private/loopback/link-local IP navigation.
+    if (isLocalHostname(hostname) || isLocalOrPrivateIp(hostname)) {
         return;
     }
 
@@ -94,9 +105,13 @@
 
     void checkDestination()
         .then((decision) => {
+            const cacheMs = decision.unresolved
+                ? CONFIG.unresolvedCacheMs
+                : CONFIG.decisionCacheMs;
+
             writeValue(decisionKey, {
                 ...decision,
-                expiresAt: Date.now() + CONFIG.decisionCacheMs,
+                expiresAt: Date.now() + cacheMs,
             });
 
             if (decision.blocked) {
@@ -125,8 +140,28 @@
 
     async function checkDestination() {
         const checkedIps = await resolveDestinationIps(hostname);
+
+        // A hostname that has no usable A/AAAA records is not treated as an
+        // error. Let the browser handle its normal DNS failure page.
         if (checkedIps.length === 0) {
-            throw new Error(`No A or AAAA records were returned for ${hostname}.`);
+            return {
+                blocked: false,
+                unresolved: true,
+                hostname,
+                checkedIps: [],
+            };
+        }
+
+        // If every resolved address is local/private, there is nothing useful
+        // for an Internet malicious-IP feed to check.
+        const publicIps = checkedIps.filter((ip) => !isLocalOrPrivateIp(ip));
+        if (publicIps.length === 0) {
+            return {
+                blocked: false,
+                localOnly: true,
+                hostname,
+                checkedIps,
+            };
         }
 
         const sources = CONFIG.blocklists.filter((source) => source.enabled);
@@ -137,7 +172,7 @@
         const loadedLists = await Promise.all(sources.map(loadBlocklist));
 
         for (const loaded of loadedLists) {
-            for (const ip of checkedIps) {
+            for (const ip of publicIps) {
                 if (loaded.entries.has(ip)) {
                     return {
                         blocked: true,
@@ -181,8 +216,12 @@
                     Accept: 'application/dns-json',
                 });
 
+                // DNS-level failures such as NXDOMAIN (3), SERVFAIL (2), etc.
+                // mean this query produced no usable address. They are not
+                // treated as a script failure; the browser can show its own DNS
+                // error if the name truly does not resolve.
                 if (typeof response.Status === 'number' && response.Status !== 0) {
-                    throw new Error(`DNS ${type.name} query returned status ${response.Status}.`);
+                    return [];
                 }
 
                 return (response.Answer ?? [])
@@ -313,6 +352,74 @@
         return null;
     }
 
+    function isLocalHostname(host) {
+        const value = normalizeHostname(host);
+        return (
+            value === 'localhost' ||
+            value.endsWith('.localhost') ||
+            value.endsWith('.local')
+        );
+    }
+
+    function isLocalOrPrivateIp(value) {
+        const ip = normalizeIp(value);
+        if (!ip) {
+            return false;
+        }
+
+        const ipv4 = parseIpv4(ip);
+        if (ipv4) {
+            const [a, b] = ipv4;
+
+            return (
+                a === 0 ||                         // 0.0.0.0/8, unspecified/current host
+                a === 10 ||                        // 10.0.0.0/8, RFC1918
+                a === 127 ||                       // 127.0.0.0/8, loopback
+                (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10, shared/CGNAT
+                (a === 169 && b === 254) ||        // 169.254.0.0/16, link-local
+                (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12, RFC1918
+                (a === 192 && b === 168)           // 192.168.0.0/16, RFC1918
+            );
+        }
+
+        // Handle IPv4-mapped IPv6 such as ::ffff:192.168.1.10.
+        const mapped = ip.match(/(?:^|:)ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+        if (mapped) {
+            return isLocalOrPrivateIp(mapped[1]);
+        }
+
+        if (ip === '::' || ip === '::1') {
+            return true; // IPv6 unspecified / loopback
+        }
+
+        const firstHextetText = ip.split(':', 1)[0];
+        if (!firstHextetText) {
+            return false;
+        }
+
+        const firstHextet = Number.parseInt(firstHextetText, 16);
+        if (!Number.isFinite(firstHextet)) {
+            return false;
+        }
+
+        return (
+            (firstHextet & 0xfe00) === 0xfc00 || // fc00::/7, unique-local
+            (firstHextet & 0xffc0) === 0xfe80    // fe80::/10, link-local
+        );
+    }
+
+    function parseIpv4(value) {
+        const match = String(value).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (!match) {
+            return null;
+        }
+
+        const octets = match.slice(1).map(Number);
+        return octets.every((octet) => octet >= 0 && octet <= 255)
+            ? octets
+            : null;
+    }
+
     function validateSource(source) {
         if (!source || !source.id || !source.name || !source.url) {
             throw new Error('Every blocklist needs a unique id, name, and URL.');
@@ -437,7 +544,7 @@
     function renderFailure(error) {
         renderScreen({
             title: 'Destination check failed',
-            message: 'The page remains stopped because the DNS lookup or a blocklist could not be checked.',
+            message: 'The page remains stopped because a blocklist could not be checked.',
             details: [
                 ['Site', hostname],
                 ['Error', error?.message || String(error)],
